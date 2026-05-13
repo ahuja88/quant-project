@@ -1,0 +1,15 @@
+,value
+cumulative_yield_net,0.04415244257476658
+annualized_yield_net,0.09156358048338853
+daily_sharpe,64.36907357732537
+max_drawdown_vs_equal,0.00016648759666215707
+total_turnover,0.6687052642214822
+average_daily_turnover,0.0037150292456749013
+rebalance_days,180.0
+active_rebalance_days,1.0
+slippage_cost_total,1687.7184825586594
+final_portfolio_value,10441524.425747667
+equal_weight_cumulative_yield,0.03406289537619478
+best_single_cumulative_yield,0.047854319185276495
+gross_cumulative_yield,0.04432848147547208
+slippage_drag,0.00017603890070549966

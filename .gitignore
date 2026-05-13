@@ -1,5 +1,9 @@
 __pycache__/
 *.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
 .venv/
 venv/
 .env
@@ -7,3 +11,6 @@ venv/
 dist/
 build/
 .DS_Store
+*.log
+*.aux
+*.out

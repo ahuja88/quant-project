@@ -1,0 +1,191 @@
+\documentclass[11pt]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{array}
+\usepackage[T1]{fontenc}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+
+\begin{document}
+
+\begin{center}
+{\LARGE \textbf{Stablecoin Yield Allocator}}\\
+\vspace{3pt}
+Turnover-aware stablecoin reserve allocation for the Kamino Maple market
+\end{center}
+
+\section*{Executive Summary}
+
+I built the allocator as a small research system rather than a one-off APR ranking rule. The final strategy forecasts persistent reserve APR, penalizes unstable APR behavior, applies concentration limits, and only accepts trades whose expected edge clears a transaction-cost hurdle. All features are computed using data strictly before each rebalance timestamp; post-rebalance APRs are used only for P\&L.
+
+The final production-style allocator generated 4.42\% cumulative net yield over the 180-day sample, versus 3.41\% for equal weight and 4.79\% for the best single reserve selected in hindsight. It also beat the naive highest-recent-APR strategy net of slippage, while using dramatically less turnover.
+
+\begin{center}
+\begin{tabular}{lrlr}
+\toprule
+\textbf{Metric} & \textbf{Value} & \textbf{Metric} & \textbf{Value} \\
+\midrule
+Net cumulative yield & 4.42\% & Equal-weight cumulative yield & 3.41\% \\
+Annualized yield & 9.16\% & Best single reserve yield & 4.79\% \\
+Daily Sharpe ratio & 64.37 & Total turnover & 66.87\% \\
+Max drawdown vs. equal weight & 0.017\% & Total slippage cost & \$1,687.72 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section*{Final Allocation Method}
+
+At the start of each UTC day, the allocator uses historical hourly APRs available strictly before the rebalance timestamp. For each reserve, it builds a next-period APR forecast from a weighted blend of exponentially weighted moving averages:
+
+\[
+\hat{\mu}_{i,t} = 0.6 \cdot \text{EWMA}_{24h,i,t}
+              + 0.3 \cdot \text{EWMA}_{7d,i,t}
+              + 0.1 \cdot \text{EWMA}_{30d,i,t}.
+\]
+
+The final target weights are produced by a constrained optimizer:
+
+\[
+\max_w \quad
+w^\top \hat{\mu}_t
+- \lambda \sqrt{w^\top \Sigma_t w}
+- \tau \sum_i |w_i - w_{i,t-1}|
+\]
+
+subject to:
+
+\[
+\sum_i w_i = 1,\qquad 0 \leq w_i \leq 50\%.
+\]
+
+The first term rewards forecast yield. The second term penalizes unstable and correlated APR behavior using a rolling APR covariance matrix. The third term penalizes trading away from current weights. The 50\% cap is a proxy risk control for issuer, liquidity, and smart-contract risks that are not present in the dataset.
+
+After solving the optimizer, I apply a practical rebalance gate. A trade is accepted only if its estimated seven-day forecast edge exceeds 1.5x estimated slippage cost, and only if the trade moves at least 10 bps of portfolio notional. This prevents small numerical or noisy forecast changes from causing unnecessary churn.
+
+\section*{Backtest Mechanics}
+
+The portfolio starts with \$10 million USDC-equivalent notional. Hourly APR is converted to hourly return as:
+
+\[
+r_{i,h} = \frac{\text{APR}_{i,h}}{365 \times 24}.
+\]
+
+At each daily rebalance, turnover is:
+
+\[
+\text{turnover}_t = \frac{1}{2}\sum_i |w_{i,t}^{target} - w_{i,t}^{current}|.
+\]
+
+Slippage is sampled from a seeded uniform 1--3 bps distribution and charged only on moved notional:
+
+\[
+\text{slippage cost}_t =
+\text{portfolio value}_t \times \text{turnover}_t \times \frac{\text{slippage bps}_t}{10{,}000}.
+\]
+
+The portfolio then earns actual hourly APRs for the next period. There is no leverage, no shorting, and all weights sum to one. The best single reserve is included only as a hindsight oracle benchmark, not as a feasible strategy.
+
+\section*{Method-by-Method Evaluation}
+
+\begin{tabular}{p{0.22\linewidth}p{0.42\linewidth}p{0.28\linewidth}}
+\toprule
+\textbf{Method} & \textbf{Mechanics} & \textbf{What It Shows} \\
+\midrule
+Equal weight & Holds one-sixth of capital in each reserve. No signal, no turnover. & Baseline for whether active allocation adds value. \\
+Highest recent APR & Allocates to the reserve with the highest trailing 24-hour APR. & Demonstrates the cost of naive APR chasing: good gross intuition, poor trading discipline. \\
+Forecast-only capped & Uses the EWMA APR forecast and a 50\% max-reserve cap, but no risk or turnover objective. & Tests whether persistent APR forecasting alone is enough. It improves yield but still churns. \\
+Forecast + risk & Adds rolling APR covariance penalty to the forecast optimizer. & Tests whether unstable APR behavior should reduce allocation size. \\
+Risk-adjusted momentum & Uses a simple score, trailing mean APR minus APR volatility, then caps and normalizes weights. & A transparent non-optimizer benchmark. \\
+Forecast + risk + turnover & Final model: forecast yield, covariance penalty, turnover penalty, cap, and cost-aware rebalance gate. & Best production-style tradeoff: high net yield with controlled turnover and low slippage. \\
+\bottomrule
+\end{tabular}
+
+\section*{Chart 1: Cumulative Net Yield}
+
+\begin{center}
+\includegraphics[width=\linewidth]{outputs/performance_chart.png}
+\end{center}
+
+This chart compares the final optimizer with equal weight, risk-adjusted momentum, and the best single reserve in hindsight. The optimizer finishes above equal weight and the simpler momentum method while staying reasonably close to the hindsight CASH oracle. The oracle is deliberately labeled as non-tradable because selecting the best single reserve requires future information.
+
+I keep the highest-recent-APR ablation out of this line chart because its issue is not final cumulative return alone; its problem is the amount of turnover and slippage required to get there. That tradeoff is clearer in the ablation chart below.
+
+\section*{Chart 2: Method Ablation}
+
+\begin{center}
+\includegraphics[width=\linewidth]{outputs/method_comparison.png}
+\end{center}
+
+This chart is the main evidence for the design choices. The highest-recent-APR method earns 4.36\% net yield, but only after 2083\% turnover and \$45.6k of slippage. Forecast-only and forecast+risk methods also improve yield, but require roughly 767\% turnover. The final optimizer earns 4.42\% net yield with only 66.87\% turnover and \$1.7k slippage, which is the best net outcome and the most realistic treasury behavior.
+
+\section*{Chart 3: Daily Reserve Weights}
+
+\begin{center}
+\includegraphics[width=\linewidth]{outputs/weights_heatmap.png}
+\end{center}
+
+The heatmap makes the allocation behavior auditable. During the warm-up period, the strategy stays near equal weight because there is not enough history to estimate stable forecasts. Afterward, it moves primarily into CASH and USD1, which are the persistent high-yield reserves in this dataset, while respecting the 50\% cap. This is the intended behavior: concentrate when the data supports it, but avoid a 100\% bet on one issuer/reserve.
+
+\section*{Chart 4: Forecast Diagnostics}
+
+\begin{center}
+\includegraphics[width=0.88\linewidth]{outputs/forecast_error_by_reserve.png}
+\end{center}
+
+The forecast-error chart reports next-day APR forecast MAE and RMSE by reserve. This is not used to tune the model in-sample; it is included as an audit diagnostic. It shows that forecasting errors are small relative to the level differences between the highest- and lowest-yielding reserves, which supports using a simple EWMA forecast rather than a more complex model.
+
+\section*{Additional Direction Explored: Diversification Controls}
+
+The final heatmap is concentrated because CASH and USD1 dominate the rolling ex-ante forecasts and the max-weight cap is 50\%. I checked this directly with a cap-sensitivity study rather than assuming it was a bug. Reducing the cap forces more reserves into the portfolio, but it also gives up some net yield because the next-best reserves have lower forecast APRs in this sample.
+
+\begin{center}
+\includegraphics[width=\linewidth]{outputs/cap_sensitivity.png}
+\end{center}
+
+This diagnostic frames concentration as a deliberate risk-control tradeoff. A 50\% cap produced the strongest net result, while 40\%, 35\%, and 30\% caps produced progressively more diversified portfolios with lower net yield. If the mandate prioritized issuer diversification over yield, I would promote a lower cap, or add an entropy/diversification term to the optimizer:
+
+\[
+\max_w \quad
+w^\top \hat{\mu}_t
+- \lambda \sqrt{w^\top \Sigma_t w}
+- \tau \sum_i |w_i - w_{i,t-1}|
++ \eta \sum_i \log(w_i + \epsilon).
+\]
+
+I did not make this the selected model because the task does not provide issuer, liquidity, or smart-contract risk inputs to calibrate the diversification benefit. Instead, the cap sensitivity is included as an additional direction explored and a clear next step for production risk policy.
+
+\section*{Addendum: Zero-Slippage Allocator}
+
+I also ran a deliberately frictionless addendum to make the trading-cost dependence explicit. This is not the selected model; it is an upper-bound diagnostic for what would happen if execution slippage were zero and, in one variant, if the allocator stopped treating turnover as costly.
+
+\begin{center}
+\includegraphics[width=\linewidth]{outputs/zero_slippage_addendum.png}
+\end{center}
+
+\begin{center}
+\small
+\begin{tabular}{p{0.25\linewidth}rrrp{0.28\linewidth}}
+\toprule
+\textbf{Variant} & \textbf{Net Yield} & \textbf{Turnover} & \textbf{Slippage} & \textbf{Takeaway} \\
+\midrule
+Selected allocator, 1--3 bps & 4.42\% & 66.87\% & \$1,688 & Production-style base case. \\
+Selected allocator, 0 bps execution & 4.43\% & 66.87\% & \$0 & Removing realized slippage adds only 1.8 bps of cumulative yield. \\
+Zero-slippage allocator & 4.43\% & 766.84\% & \$0 & Setting the cost gate to 0 bps creates much more trading but almost no extra return. \\
+Frictionless optimizer & 4.45\% & 766.83\% & \$0 & Also removing the turnover penalty adds less than 4 bps versus the selected production run. \\
+Highest-recent-APR, 0 bps execution & 4.83\% & 2083.33\% & \$0 & Looks best only in a free-trading world and requires over 20x notional turnover. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The useful result is that the selected allocator is not fragile to the exact slippage draw: switching its realized execution cost from 1--3 bps to 0 bps changes cumulative yield from 4.42\% to 4.43\%. The more aggressive zero-slippage variants mostly convert the same forecast signal into much higher turnover. The APR-chasing rule is included only to show the unrealistic upper bound if all trading were free.
+
+\section*{Limitations}
+
+This backtest only models APR dynamics and simple rebalance slippage. It does not model reserve liquidity depth, issuer risk, smart-contract risk, stablecoin depeg risk, bridge risk, oracle risk, utilization shocks, withdrawal constraints, priority fees, transaction failure, custody constraints, or governance changes.
+
+With more time, I would add liquidity-aware capacity constraints, reserve-level risk scores, depeg stress tests, gas and priority-fee modeling, Bayesian/shrinkage forecasts, entropy/diversification regularization, and walk-forward parameter selection.
+
+\end{document}
