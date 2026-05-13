@@ -31,6 +31,24 @@ sum(w) = 1
 
 The 50% reserve cap is a simple proxy risk control because the dataset does not include issuer, liquidity, bridge, smart-contract, or depeg risk. After optimization, a rebalance is accepted only if the expected seven-day edge clears a 1.5x estimated slippage hurdle and the trade moves at least 10 bps of portfolio notional.
 
+## Hyperparameter Rationale
+
+I treated the parameters as conservative scale and policy choices, not as a grid search over final backtest return. The selected values were chosen to make the strategy robust to noisy hourly APRs and trading frictions:
+
+| Parameter | Value | Rationale |
+| --- | ---: | --- |
+| Minimum history | 7 days | Gives the short and medium EWMA inputs enough observations before the optimizer is trusted; the warm-up period stays near equal weight. |
+| Forecast halflives | 24h, 7d, 30d | Separates short-term rate persistence, weekly regime level, and a slower anchor. Lending APRs move quickly, so the 24h component receives the most weight, but the 7d and 30d terms reduce one-day noise chasing. |
+| Forecast blend | 60% / 30% / 10% | A deliberately monotone recency blend: most weight on the newest persistent signal, with smaller stabilizers. I used forecast-error diagnostics as an audit, not as a parameter optimization loop. |
+| Risk lookback | 14 days | Provides 336 hourly observations for a 6-reserve covariance estimate while still reflecting recent APR instability. |
+| Risk aversion | 0.05 | Keeps the volatility penalty secondary to expected APR. The ablation shows forecast+risk behaves close to forecast-only, which is the intended role: reduce unstable allocations, not drive the whole model. |
+| Turnover penalty | 0.001 APR units | A soft regularizer equal to roughly 10 bps annualized per unit of L1 weight movement; it discourages small reallocations without blocking trades with meaningful yield edge. |
+| Estimated slippage | 2 bps | Midpoint of the required 1-3 bps execution-cost range. Realized slippage is still drawn from the seeded uniform distribution in the backtest. |
+| Rebalance hurdle | 1.5x expected slippage | Requires expected edge to clear costs with a margin, so trades are not accepted simply because they barely exceed the average slippage estimate. |
+| Expected holding horizon | 7 days | Matches the medium-term signal horizon: the allocator can rebalance daily, but a trade should make sense over a week rather than only over the next noisy hour. |
+| Minimum trade size | 10 bps turnover | Operational materiality threshold to avoid optimizer dust trades and floating-point churn. |
+| Max reserve weight | 50% | A portfolio-risk policy proxy in the absence of issuer, liquidity, depeg, bridge, and smart-contract risk inputs. I report lower-cap sensitivity instead of hiding the concentration tradeoff. |
+
 ## Method-by-Method Evaluation
 
 | Method | Mechanics | What it tests |

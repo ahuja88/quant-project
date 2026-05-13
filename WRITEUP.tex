@@ -65,6 +65,14 @@ The first term rewards forecast yield. The second term penalizes unstable and co
 
 After solving the optimizer, I apply a practical rebalance gate. A trade is accepted only if its estimated seven-day forecast edge exceeds 1.5x estimated slippage cost, and only if the trade moves at least 10 bps of portfolio notional. This prevents small numerical or noisy forecast changes from causing unnecessary churn.
 
+\section*{Hyperparameter Rationale}
+
+I treated the parameters as conservative scale and policy choices, not as a grid search over final backtest return. The 7-day warm-up gives the short and medium EWMA inputs enough observations before the optimizer is trusted. The 24h, 7d, and 30d halflives separate short-term rate persistence, weekly regime level, and a slower anchor; the 60/30/10 blend is a monotone recency weighting that favors the newest persistent signal without turning the model into a one-day APR chaser.
+
+The 14-day covariance lookback gives 336 hourly observations for a 6-reserve risk estimate while still reflecting recent APR instability. The risk-aversion value of 0.05 is deliberately secondary to expected APR; the forecast+risk ablation stays close to forecast-only, which is the intended role. The 0.001 APR-unit turnover penalty is a soft regularizer: it discourages small reallocations without blocking trades with meaningful yield edge.
+
+The estimated 2 bps slippage is the midpoint of the required 1--3 bps execution-cost range; realized slippage is still drawn from the seeded uniform distribution. The 1.5x hurdle requires expected edge to clear costs with a margin, the 7-day holding horizon matches the medium-term signal, and the 10 bps minimum trade size avoids optimizer dust trades. The 50\% reserve cap is a portfolio-risk policy proxy in the absence of issuer, liquidity, depeg, bridge, and smart-contract risk inputs; lower-cap sensitivity is reported rather than hidden.
+
 \section*{Backtest Mechanics}
 
 The portfolio starts with \$10 million USDC-equivalent notional. Hourly APR is converted to hourly return as:
