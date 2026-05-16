@@ -29,7 +29,7 @@ sum(w) = 1
 0 <= w_i <= 50%
 ```
 
-The 50% reserve cap is a simple proxy risk control because the dataset does not include issuer, liquidity, bridge, smart-contract, or depeg risk. After optimization, a rebalance is accepted only if the expected seven-day edge clears a 1.5x estimated slippage hurdle and the trade moves at least 10 bps of portfolio notional.
+The 50% reserve cap is a simple proxy risk control because the dataset does not include issuer, liquidity, bridge, smart-contract, or depeg risk. After optimization, an active target change is accepted only if the expected seven-day edge clears a 1.5x estimated slippage hurdle and the proposed model-driven trade moves at least 10 bps of portfolio notional.
 
 ## Hyperparameter Rationale
 
@@ -46,7 +46,7 @@ I treated the parameters as conservative scale and policy choices, not as a grid
 | Estimated slippage | 2 bps | Midpoint of the required 1-3 bps execution-cost range. Realized slippage is still drawn from the seeded uniform distribution in the backtest. |
 | Rebalance hurdle | 1.5x expected slippage | Requires expected edge to clear costs with a margin, so trades are not accepted simply because they barely exceed the average slippage estimate. |
 | Expected holding horizon | 7 days | Matches the medium-term signal horizon: the allocator can rebalance daily, but a trade should make sense over a week rather than only over the next noisy hour. |
-| Minimum trade size | 10 bps turnover | Operational materiality threshold to avoid optimizer dust trades and floating-point churn. |
+| Minimum trade size | 10 bps turnover | Operational materiality threshold for model-driven active target changes. The simulator still records each daily rebalance timestamp and may charge tiny drift-reset slippage below this level. |
 | Max reserve weight | 50% | A portfolio-risk policy proxy in the absence of issuer, liquidity, depeg, bridge, and smart-contract risk inputs. I report lower-cap sensitivity instead of hiding the concentration tradeoff. |
 
 ## Method-by-Method Evaluation
@@ -75,7 +75,7 @@ turnover = 0.5 * sum(abs(target_weight - current_weight))
 slippage_cost = portfolio_value * turnover * uniform(1, 3) / 10_000
 ```
 
-Slippage is seeded for reproducibility and charged only on moved notional. There is no leverage, no shorting, and weights sum to one. The best single reserve is reported as a hindsight oracle benchmark, not a feasible strategy.
+Slippage is seeded for reproducibility and charged only on moved notional. The `rebalances.csv` file records each daily rebalance timestamp, including very small drift-reset trades caused by hourly accrual and weight normalization. I therefore treat `active_rebalance_days` as the count of material days with at least 10 bps turnover, while total turnover and slippage include all recorded moved notional. There is no leverage, no shorting, and weights sum to one. The best single reserve is reported as a hindsight oracle benchmark, not a feasible strategy.
 
 ## Results
 

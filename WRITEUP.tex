@@ -63,7 +63,7 @@ subject to:
 
 The first term rewards forecast yield. The second term penalizes unstable and correlated APR behavior using a rolling APR covariance matrix. The third term penalizes trading away from current weights. The 50\% cap is a proxy risk control for issuer, liquidity, and smart-contract risks that are not present in the dataset.
 
-After solving the optimizer, I apply a practical rebalance gate. A trade is accepted only if its estimated seven-day forecast edge exceeds 1.5x estimated slippage cost, and only if the trade moves at least 10 bps of portfolio notional. This prevents small numerical or noisy forecast changes from causing unnecessary churn.
+After solving the optimizer, I apply a practical rebalance gate. An active target change is accepted only if its estimated seven-day forecast edge exceeds 1.5x estimated slippage cost, and only if the proposed model-driven trade moves at least 10 bps of portfolio notional. This prevents small numerical or noisy forecast changes from causing unnecessary churn.
 
 \section*{Hyperparameter Rationale}
 
@@ -71,7 +71,7 @@ I treated the parameters as conservative scale and policy choices, not as a grid
 
 The 14-day covariance lookback gives 336 hourly observations for a 6-reserve risk estimate while still reflecting recent APR instability. The risk-aversion value of 0.05 is deliberately secondary to expected APR; the forecast+risk ablation stays close to forecast-only, which is the intended role. The 0.001 APR-unit turnover penalty is a soft regularizer: it discourages small reallocations without blocking trades with meaningful yield edge.
 
-The estimated 2 bps slippage is the midpoint of the required 1--3 bps execution-cost range; realized slippage is still drawn from the seeded uniform distribution. The 1.5x hurdle requires expected edge to clear costs with a margin, the 7-day holding horizon matches the medium-term signal, and the 10 bps minimum trade size avoids optimizer dust trades. The 50\% reserve cap is a portfolio-risk policy proxy in the absence of issuer, liquidity, depeg, bridge, and smart-contract risk inputs; lower-cap sensitivity is reported rather than hidden.
+The estimated 2 bps slippage is the midpoint of the required 1--3 bps execution-cost range; realized slippage is still drawn from the seeded uniform distribution. The 1.5x hurdle requires expected edge to clear costs with a margin, the 7-day holding horizon matches the medium-term signal, and the 10 bps minimum trade size applies to model-driven active target changes. The simulator still records daily rebalance timestamps and may charge tiny drift-reset slippage below this materiality threshold. The 50\% reserve cap is a portfolio-risk policy proxy in the absence of issuer, liquidity, depeg, bridge, and smart-contract risk inputs; lower-cap sensitivity is reported rather than hidden.
 
 \section*{Backtest Mechanics}
 
@@ -95,6 +95,8 @@ Slippage is sampled from a seeded uniform 1--3 bps distribution and charged only
 \]
 
 The portfolio then earns actual hourly APRs for the next period. There is no leverage, no shorting, and all weights sum to one. The best single reserve is included only as a hindsight oracle benchmark, not as a feasible strategy.
+
+The rebalance log records every daily timestamp, including very small drift-reset trades caused by hourly accrual and weight normalization. I therefore use \texttt{active\_rebalance\_days} for material days with at least 10 bps turnover, while total turnover and slippage include all recorded moved notional.
 
 \section*{Method-by-Method Evaluation}
 
