@@ -1,127 +1,181 @@
-\documentclass[11pt]{article}
+\documentclass[11pt]{paper}
 \usepackage[margin=0.75in]{geometry}
 \usepackage{booktabs}
 \usepackage{amsmath}
 \usepackage{graphicx}
 \usepackage{array}
 \usepackage[T1]{fontenc}
+\usepackage[hidelinks]{hyperref}
 
 \setlength{\parindent}{0pt}
 \setlength{\parskip}{6pt}
 
 \begin{document}
 
-\begin{center}
+
 {\LARGE \textbf{Stablecoin Yield Allocator}}\\
 \vspace{3pt}
-Turnover-aware stablecoin reserve allocation for the Kamino Maple market
-\end{center}
+A risk-aware allocation strategy for Kamino Maple lending reserves
 
-\section*{Executive Summary}
+\section*{Abstract}
 
-I built the allocator as a small research system rather than a one-off APR ranking rule. The final strategy forecasts persistent reserve APR, penalizes unstable APR behavior, applies concentration limits, and only accepts trades whose expected edge clears a transaction-cost hurdle. All features are computed using data strictly before each rebalance timestamp; post-rebalance APRs are used only for P\&L.
+This project builds an allocation strategy for a stablecoin lending portfolio on Kamino Maple. The portfolio can allocate across six reserves: USDC, PYUSD, USDG, CASH, USDS, and USD1. The basic challenge is that the highest quoted APR is not always the best allocation target. APRs are noisy, they move by regime, and frequently chasing the top rate can create unnecessary turnover relative to the size of the yield signal.
 
-The final production-style allocator generated 4.42\% cumulative net yield over the 180-day sample, versus 3.41\% for equal weight and 4.79\% for the best single reserve selected in hindsight. It also beat the naive highest-recent-APR strategy net of slippage, while using dramatically less turnover.
+The allocator estimates each reserve's expected APR using a simple Bayesian filtering approach. Instead of allocating only to the highest posterior mean, it uses a lower credible bound so that reserves with more uncertain forecasts are penalized. The optimization also includes turnover costs, an APR-dispersion penalty, and a 50\% maximum weight per reserve. A no-trade rule is then applied so that the strategy only rebalances when the expected improvement is large enough to justify the estimated slippage cost.
+
+Over the 180-day sample from November 2025 to April 2026, the strategy returned 4.23\% cumulative net yield, compared with 3.41\% for equal weight and 4.79\% for the best single reserve in hindsight. The strongest backtest result came from a simpler EWMA-based version, which returned 4.42\% with much lower turnover. This means the Bayesian version is not justified by raw backtest performance alone. Its main advantage is that it gives a cleaner framework for treating forecast uncertainty and for extending the allocator to include structural stablecoin risk, such as depeg, bridge, redemption, and pool-credit risk.
 
 \begin{center}
 \begin{tabular}{lrlr}
 \toprule
 \textbf{Metric} & \textbf{Value} & \textbf{Metric} & \textbf{Value} \\
 \midrule
-Net cumulative yield & 4.42\% & Equal-weight cumulative yield & 3.41\% \\
-Annualized yield & 9.16\% & Best single reserve yield & 4.79\% \\
-Daily Sharpe ratio & 64.37 & Total turnover & 66.87\% \\
-Max drawdown vs. equal weight & 0.017\% & Total slippage cost & \$1,687.72 \\
+Net cumulative yield & 4.23\% & Equal-weight cumulative yield & 3.41\% \\
+Annualized yield & 8.77\% & Best single reserve yield & 4.79\% \\
+Daily Sharpe, APR-accrual smoothness & 53.62 & One-way turnover & 812.32\% \\
+Max drawdown vs. equal weight & 0.02\% & Realized slippage & \$15,287.00 \\
 \bottomrule
 \end{tabular}
 \end{center}
 
-\section*{Final Allocation Method}
+\section*{Reserve Universe}
 
-At the start of each UTC day, the allocator uses historical hourly APRs available strictly before the rebalance timestamp. For each reserve, it builds a next-period APR forecast from a weighted blend of exponentially weighted moving averages:
+The backtest allocates across six Kamino Maple reserves: USDC, PYUSD, USDG, CASH, USDS, and USD1. For return accounting, each reserve is treated as a \$1 NAV lending instrument. Economically, however, the reserves are not identical. They differ by issuer, backing, redemption path, transparency, wrapper structure, bridge exposure, and protocol risk.
+
+USDC, PYUSD, USDG, and USD1 are closest to fiat-reserve stablecoins. Their public materials describe backing through cash, short-term Treasuries, dollar deposits, or similar cash-equivalent assets. USDS and CASH are less directly comparable. USDS is tied to the Sky protocol and its broader balance-sheet activity, while CASH is better understood as a yield-bearing strategy wrapper rather than a passive dollar reserve.
+
+This distinction matters because the allocator only observes hourly lending APRs. It does not observe stablecoin market prices, reserve quality, redemption frictions, liquidity depth, bridge risk, or smart-contract exposure. A high APR, especially for CASH, may therefore reflect an embedded yield strategy rather than a pure lending opportunity. For this reason, the backtest uses a concentration cap and treats structural stablecoin risk as an important limitation rather than something solved by the APR model.
+
+\begin{center}
+\includegraphics[width=\linewidth]{outputs/daily_yield_by_reserve.png}
+\end{center}
+
+The chart shows each reserve's realized daily yield, computed by compounding hourly APRs over each UTC day. This is the yield signal available to the allocator before applying forecast uncertainty, turnover costs, and concentration limits.
+\section*{Allocation Method}
+
+The main problem is that the highest recent APR is not necessarily the best place to allocate. APRs in this market are noisy, and some high-rate periods are short-lived. If the strategy simply chases the reserve with the highest trailing APR, it can trade too often and give back part of the yield advantage through slippage. The allocator therefore needs to do three things: estimate which APRs are likely to persist, account for uncertainty in those estimates, and avoid rebalancing unless the expected improvement is large enough.
+
+At the start of each UTC day, the strategy uses only the hourly APR data available before that rebalance time. For each reserve, I model the observed APR as a noisy signal of an underlying yield level:
 
 \[
-\hat{\mu}_{i,t} = 0.6 \cdot \text{EWMA}_{24h,i,t}
-              + 0.3 \cdot \text{EWMA}_{7d,i,t}
-              + 0.1 \cdot \text{EWMA}_{30d,i,t}.
+\theta_{i,t} = \theta_{i,t-1} + \epsilon_{i,t},
+\qquad
+y_{i,t} = \theta_{i,t} + \eta_{i,t}.
 \]
 
-The final target weights are produced by a constrained optimizer:
+Here, \(\theta_{i,t}\) is the latent APR level for reserve \(i\), and \(y_{i,t}\) is the observed hourly APR. The Kalman filter updates the posterior mean \(m_{i,t}\) and posterior variance \(s^2_{i,t}\) for each reserve. This lets the model treat a single high APR print as evidence, but not as enough evidence to immediately dominate the portfolio.
+
+The allocation objective uses a lower credible bound instead of the posterior mean alone. For a portfolio \(w\), the credible-bound term is
+
+\[
+\operatorname{LCB}_z(w) =
+w^\top m_t - z\sqrt{w^\top S_t w},
+\qquad
+S_t = \operatorname{diag}(s^2_{1,t},\dots,s^2_{n,t}).
+\]
+
+This rewards reserves with high expected APR, but penalizes forecasts that are more uncertain. I use \(z=1.645\), corresponding to a one-sided 95\% lower credible bound.
+
+The final daily optimization problem is
 
 \[
 \max_w \quad
-w^\top \hat{\mu}_t
+\operatorname{LCB}_z(w)
 - \lambda \sqrt{w^\top \Sigma_t w}
 - \tau \sum_i |w_i - w_{i,t-1}|
 \]
 
-subject to:
+subject to
 
 \[
-\sum_i w_i = 1,\qquad 0 \leq w_i \leq 50\%.
+\sum_i w_i = 1,
+\qquad
+0 \leq w_i \leq 50\%.
 \]
 
-The first term rewards forecast yield. The second term penalizes unstable and correlated APR behavior using a rolling APR covariance matrix. The third term penalizes trading away from current weights. The 50\% cap is a proxy risk control for issuer, liquidity, and smart-contract risks that are not present in the dataset.
+The covariance term \(\Sigma_t\) is estimated from recent APR history. It is not meant to measure full stablecoin risk; it only penalizes reserves whose lending APRs have recently been unstable. The turnover term discourages unnecessary reallocations, and the 50\% cap prevents the strategy from concentrating entirely in one reserve when the dataset does not contain enough information to model issuer risk, liquidity risk, bridge risk, depeg risk, or smart-contract risk directly.
 
-After solving the optimizer, I apply a practical rebalance gate. An active target change is accepted only if its estimated seven-day forecast edge exceeds 1.5x estimated slippage cost, and only if the proposed model-driven trade moves at least 10 bps of portfolio notional. This prevents small numerical or noisy forecast changes from causing unnecessary churn.
+After solving for the target allocation, the strategy applies a no-trade rule. A rebalance is accepted only if the expected improvement in the same utility function clears the estimated execution-cost hurdle:
 
-\section*{Hyperparameter Rationale}
+\[
+\frac{H}{365}\left[
+U_t(w^\star_t;w_{t-1}) - U_t(w_{t-1};w_{t-1})
+\right]
+>
+h \cdot \text{one-way turnover}(w^\star_t,w_{t-1})
+\cdot \frac{\text{estimated slippage bps}}{10{,}000}.
+\]
 
-I treated the parameters as conservative scale and policy choices, not as a grid search over final backtest return. The 7-day warm-up gives the short and medium EWMA inputs enough observations before the optimizer is trusted. The 24h, 7d, and 30d halflives separate short-term rate persistence, weekly regime level, and a slower anchor; the 60/30/10 blend is a monotone recency weighting that favors the newest persistent signal without turning the model into a one-day APR chaser.
+One-way turnover is computed as
 
-The 14-day covariance lookback gives 336 hourly observations for a 6-reserve risk estimate while still reflecting recent APR instability. The risk-aversion value of 0.05 is deliberately secondary to expected APR; the forecast+risk ablation stays close to forecast-only, which is the intended role. The 0.001 APR-unit turnover penalty is a soft regularizer: it discourages small reallocations without blocking trades with meaningful yield edge.
+\[
+\text{one-way turnover}(a,b)
+=
+\frac{1}{2}\sum_i |a_i-b_i|.
+\]
 
-The estimated 2 bps slippage is the midpoint of the required 1--3 bps execution-cost range; realized slippage is still drawn from the seeded uniform distribution. The 1.5x hurdle requires expected edge to clear costs with a margin, the 7-day holding horizon matches the medium-term signal, and the 10 bps minimum trade size applies to model-driven active target changes. The simulator still records daily rebalance timestamps and may charge tiny drift-reset slippage below this materiality threshold. The 50\% reserve cap is a portfolio-risk policy proxy in the absence of issuer, liquidity, depeg, bridge, and smart-contract risk inputs; lower-cap sensitivity is reported rather than hidden.
+The factor of \(1/2\) matters because moving 10\% of the portfolio from one reserve to another creates 20\% of absolute weight movement, but only 10\% of the portfolio is actually traded. Since the APR data does not include order-book depth, route quotes, fill prices, or priority-fee data, I use 2 bps as the pre-trade slippage estimate, which is the midpoint of the stipulated 1--3 bps range. The backtest then charges realized slippage from a seeded 1--3 bps draw on executed trades.
+
+This no-trade rule is important because the edge between reserves is often small. The strategy should not rebalance just because the optimizer finds a slightly better allocation. It should rebalance only when the expected gain is large enough to justify the trading cost.
+
+\section*{Why Use the Kalman Filter}
+
+The EWMA ablation performs better in this sample on raw net yield, so I do not claim that the Kalman forecast wins because of the backtest leaderboard. I use the Kalman setup because it matches the objective more cleanly.
+
+The lower-credible-bound objective needs both an expected APR and an uncertainty estimate. The Kalman filter gives both from the same model: a posterior mean and a posterior state variance. EWMA gives a smoothed APR estimate, but its uncertainty has to be estimated separately. The Kalman version is also easier to extend later, since the process noise can be adjusted around market stress, reserve-specific uncertainty, or event periods.
+
+In that sense, EWMA is a strong simpler benchmark, while the Kalman model is the more coherent framework for a risk-aware allocator.
+
+\section*{Hyperparameter Choices}
+
+The strategy is intentionally conservative. It waits for at least 7 days of history before moving away from equal weight, uses a 30-day Bayesian lookback for the APR forecast, and estimates APR-process covariance over a 14-day window. The process noise ratio is set to 0.05 so the latent APR can adapt over time without treating every hourly observation as a regime change. The prior variance multiplier is 4.0, which makes the initial prior loose enough for new data to matter.
+
+The risk-aversion parameter is set to 0.05. This is not a return-maximizing choice in the sample: the \(\lambda=0\) ablation slightly outperforms on net yield after the aligned no-trade gate. I therefore interpret the covariance penalty as a stability control rather than as a parameter that the backtest proves is necessary. The turnover penalty is set to 0.001, and the no-trade hurdle requires expected utility improvement to clear estimated execution costs by a factor of 1.5. Trades below 10 bps of one-way turnover are ignored as operationally too small.
+
+The 50\% maximum reserve weight is also not fitted from the data. It is a policy constraint. Since the dataset only contains APR histories, the optimizer does not know whether a reserve has greater issuer, liquidity, bridge, redemption, or smart-contract risk. The cap prevents the strategy from turning a statistical APR signal into full exposure to one reserve.
 
 \section*{Backtest Mechanics}
 
-The portfolio starts with \$10 million USDC-equivalent notional. Hourly APR is converted to hourly return as:
+The portfolio starts with \$10 million of USDC-equivalent notional. Hourly APR is converted into hourly return as
 
 \[
 r_{i,h} = \frac{\text{APR}_{i,h}}{365 \times 24}.
 \]
 
-At each daily rebalance, turnover is:
+At each rebalance, traded notional and slippage are computed from one-way turnover:
 
 \[
-\text{turnover}_t = \frac{1}{2}\sum_i |w_{i,t}^{target} - w_{i,t}^{current}|.
+\text{one-way turnover}_t =
+\frac{1}{2}\sum_i |w_{i,t}^{target} - w_{i,t}^{current}|,
 \]
 
-Slippage is sampled from a seeded uniform 1--3 bps distribution and charged only on moved notional:
+\[
+\text{traded notional}_t =
+\text{portfolio value}_t \times \text{one-way turnover}_t,
+\]
 
 \[
 \text{slippage cost}_t =
-\text{portfolio value}_t \times \text{turnover}_t \times \frac{\text{slippage bps}_t}{10{,}000}.
+\text{traded notional}_t
+\times
+\frac{\text{realized slippage bps}_t}{10{,}000}.
 \]
 
-The portfolio then earns actual hourly APRs for the next period. There is no leverage, no shorting, and all weights sum to one. The best single reserve is included only as a hindsight oracle benchmark, not as a feasible strategy.
+Slippage is charged only on traded notional, not on the full portfolio. Total turnover is the cumulative one-way traded fraction across all executed rebalances. For example, total turnover of 812.32\% means that cumulative traded notional was about 8.12 times the portfolio value over the sample.
 
-The rebalance log records every daily timestamp, including very small drift-reset trades caused by hourly accrual and weight normalization. I therefore use \texttt{active\_rebalance\_days} for material days with at least 10 bps turnover, while total turnover and slippage include all recorded moved notional.
+The best single reserve benchmark is included only as a hindsight oracle. It is useful for context, but it is not a feasible strategy because it requires knowing in advance which reserve will perform best over the full sample.
+\section*{Results and Diagnostics}
 
-\section*{Method-by-Method Evaluation}
-
-\begin{tabular}{p{0.22\linewidth}p{0.42\linewidth}p{0.28\linewidth}}
-\toprule
-\textbf{Method} & \textbf{Mechanics} & \textbf{What It Shows} \\
-\midrule
-Equal weight & Holds one-sixth of capital in each reserve. No signal, no turnover. & Baseline for whether active allocation adds value. \\
-Highest recent APR & Allocates to the reserve with the highest trailing 24-hour APR. & Demonstrates the cost of naive APR chasing: good gross intuition, poor trading discipline. \\
-Forecast-only capped & Uses the EWMA APR forecast and a 50\% max-reserve cap, but no risk or turnover objective. & Tests whether persistent APR forecasting alone is enough. It improves yield but still churns. \\
-Forecast + risk & Adds rolling APR covariance penalty to the forecast optimizer. & Tests whether unstable APR behavior should reduce allocation size. \\
-Risk-adjusted momentum & Uses a simple score, trailing mean APR minus APR volatility, then caps and normalizes weights. & A transparent non-optimizer benchmark. \\
-Forecast + risk + turnover & Final model: forecast yield, covariance penalty, turnover penalty, cap, and cost-aware rebalance gate. & Best production-style tradeoff: high net yield with controlled turnover and low slippage. \\
-\bottomrule
-\end{tabular}
-
+The figures below compare the selected allocator against simple benchmarks, ablations, and risk diagnostics. I focus on net yield, turnover, concentration, and the extent to which the model's risk controls actually change behavior.
 \section*{Chart 1: Cumulative Net Yield}
 
 \begin{center}
 \includegraphics[width=\linewidth]{outputs/performance_chart.png}
 \end{center}
 
-This chart compares the final optimizer with equal weight, risk-adjusted momentum, and the best single reserve in hindsight. The optimizer finishes above equal weight and the simpler momentum method while staying reasonably close to the hindsight CASH oracle. The oracle is deliberately labeled as non-tradable because selecting the best single reserve requires future information.
+This chart shows cumulative net yield for the final allocator, equal weight, risk-adjusted momentum, and each individual reserve. The best single reserve is shown for context, but it is not a feasible strategy because it can only be chosen with hindsight.
 
-I keep the highest-recent-APR ablation out of this line chart because its issue is not final cumulative return alone; its problem is the amount of turnover and slippage required to get there. That tradeoff is clearer in the ablation chart below.
+The main takeaway is that the allocator improves on equal weight, but it does not beat the best individual reserve. That is expected. The strategy is not trying to make an all-in hindsight bet; it is trying to allocate using only information available at the time while controlling turnover and concentration. CASH performs especially well in this sample, but I would not read that as evidence that CASH is simply the safest or best reserve. As discussed above, CASH appears to be a more complex yield product, so its higher APR should be interpreted with additional caution.
 
 \section*{Chart 2: Method Ablation}
 
@@ -129,47 +183,94 @@ I keep the highest-recent-APR ablation out of this line chart because its issue 
 \includegraphics[width=\linewidth]{outputs/method_comparison.png}
 \end{center}
 
-This chart is the main evidence for the design choices. The highest-recent-APR method earns 4.36\% net yield, but only after 2083\% turnover and \$45.6k of slippage. Forecast-only and forecast+risk methods also improve yield, but require roughly 767\% turnover. The final optimizer earns 4.42\% net yield with only 66.87\% turnover and \$1.7k slippage, which is the best net outcome and the most realistic treasury behavior.
+This chart is useful because it shows what each modeling choice actually adds. The highest-recent-APR rule does well on net yield, but it gets there by trading aggressively. It earns 4.36\% net yield, but with 2083\% cumulative one-way turnover and \$45.6k of realized slippage. That is the main problem with simply chasing the top quoted rate.
 
-\section*{Chart 3: Daily Reserve Weights}
+The strongest result in this sample is the deterministic EWMA version with risk and turnover controls. It earns 4.42\% with only 66.87\% one-way turnover. That matters because it means the Bayesian version does not win on raw backtest performance. The reason to keep the Bayesian setup is not that it dominates EWMA in this sample, but that it gives a cleaner way to connect the forecast, uncertainty penalty, and later risk extension.
+
+The zero-risk-aversion Bayesian version also slightly outperforms the final Bayesian allocator, which means the APR covariance penalty is not a return-improving term in this run. I keep it as a conservative stability control, not because the backtest proves it is necessary. Overall, the chart makes the tradeoff clear: the final method is not the highest-yielding version, but it is more disciplined about uncertainty, turnover, and concentration.
+
+\section*{Chart 3: Turnover Time Series}
+
+\begin{center}
+\includegraphics[width=\linewidth]{outputs/turnover_timeseries.png}
+\end{center}
+
+The bars show daily one-way turnover, and the line shows cumulative one-way turnover over the backtest. This helps distinguish between a strategy that occasionally makes large rotations and one that constantly makes small trades.
+
+This matters because the slippage assumption is only a simplified execution-cost model. Charging 1--3 bps on traded notional is reasonable for a controlled backtest, but it should not be treated as a full liquidity model. If the strategy is exiting a large position in a smaller or thinner reserve, actual trading costs could be much higher. This is one reason I treat the turnover results as a core part of performance rather than a secondary detail.
+
+\section*{Chart 4: Daily Reserve Weights}
 
 \begin{center}
 \includegraphics[width=\linewidth]{outputs/weights_heatmap.png}
 \end{center}
 
-The heatmap makes the allocation behavior auditable. During the warm-up period, the strategy stays near equal weight because there is not enough history to estimate stable forecasts. Afterward, it moves primarily into CASH and USD1, which are the persistent high-yield reserves in this dataset, while respecting the 50\% cap. This is the intended behavior: concentrate when the data supports it, but avoid a 100\% bet on one issuer/reserve.
+The heatmap shows that the allocator is still fairly concentrated. CASH and USD1 receive large weights for much of the sample because they often have the strongest lower-credible-yield estimates. The 50\% cap matters here: without it, the optimizer would likely put even more weight into the same high-APR reserves.
+In the Jan. 11--25 window, the portfolio briefly added USDC, PYUSD, and USDS. At the same time, markets were approaching the Jan. 27--28 FOMC meeting, so front-end-rate expectations were relevant background for stablecoin lending markets. The allocator itself only used APR histories, but this context matters because lending APRs do not move in isolation. Changes in reserve demand, risk appetite, and rate expectations can all affect the yield environment the model observes.
 
-\section*{Chart 4: Forecast Diagnostics}
+In the Feb. 16--Mar. 1 window, the portfolio again moved away from USD1 after briefly adding it back. This period overlapped with reported USD1 peg instability, which is important context for interpreting the weight change. The model did not use USD1 spot-price data or depeg indicators, so I would not treat the rotation as evidence of event detection. But the timing is still useful: it shows that one of the largest allocation shifts occurred during a period when there was also reserve-specific stress outside the APR dataset.
+
+This is useful, but it also shows the main limitation of the model. The allocator can respond to APR forecasts, posterior uncertainty, recent APR instability, and turnover costs. It cannot directly see issuer risk, redemption risk, bridge risk, liquidity depth, depeg risk, or smart-contract risk. So if CASH or USD1 carry additional structural risk, the model only captures that risk if it shows up indirectly through the APR series.
+
+For that reason, I read this chart as evidence that the concentration cap is necessary, not as evidence that the portfolio is fully risk-aware. The cap prevents a 100\% allocation to one reserve, but it does not replace better reserve-level risk inputs.
+\section*{Chart 5: Forecast Diagnostics}
 
 \begin{center}
 \includegraphics[width=0.88\linewidth]{outputs/forecast_error_by_reserve.png}
 \end{center}
 
-The forecast-error chart reports next-day APR forecast MAE and RMSE by reserve. This is not used to tune the model in-sample; it is included as an audit diagnostic. It shows that forecasting errors are small relative to the level differences between the highest- and lowest-yielding reserves, which supports using a simple EWMA forecast rather than a more complex model.
+This chart checks how well the APR forecast performed by reserve. The top panel shows the daily next-day forecast error, measured as realized next-day APR minus the forecast made before that day. The bottom panel summarizes the same errors with MAE and RMSE.
 
-\section*{Additional Direction Explored: Diversification Controls}
-
-The final heatmap is concentrated because CASH and USD1 dominate the rolling ex-ante forecasts and the max-weight cap is 50\%. I checked this directly with a cap-sensitivity study rather than assuming it was a bug. Reducing the cap forces more reserves into the portfolio, but it also gives up some net yield because the next-best reserves have lower forecast APRs in this sample.
+I use this as a diagnostic rather than as another tuning target. The point is to see where the Bayesian forecast was consistently missing and which reserves were harder to forecast. Large errors here matter because the allocator is only as good as the APR signal it is using.
+\section*{Chart 6: Concentration Cap Sensitivity}
 
 \begin{center}
 \includegraphics[width=\linewidth]{outputs/cap_sensitivity.png}
 \end{center}
 
-This diagnostic frames concentration as a deliberate risk-control tradeoff. A 50\% cap produced the strongest net result, while 40\%, 35\%, and 30\% caps produced progressively more diversified portfolios with lower net yield. If the mandate prioritized issuer diversification over yield, I would promote a lower cap, or add an entropy/diversification term to the optimizer:
+\begin{center}
+\begin{tabular}{rlp{0.58\linewidth}}
+\toprule
+\textbf{Max reserve cap} & \textbf{Net yield} & \textbf{Interpretation} \\
+\midrule
+25\% & 3.82\% & Most diversified cap tested; lowers concentration but gives up meaningful yield. \\
+50\% & 4.23\% & Baseline specification; limits single-reserve exposure while keeping most of the yield. \\
+75\% & 4.43\% & Recovers more yield by allowing more concentration, especially in CASH. \\
+100\% & 4.58\% & Uncapped version; highest yield, but average CASH weight rises to 88.6\%. \\
+\bottomrule
+\end{tabular}
+\end{center}
 
-\[
-\max_w \quad
-w^\top \hat{\mu}_t
-- \lambda \sqrt{w^\top \Sigma_t w}
-- \tau \sum_i |w_i - w_{i,t-1}|
-+ \eta \sum_i \log(w_i + \epsilon).
-\]
+This sensitivity shows the cost of the concentration cap. The backtest rewards putting more weight into the highest-APR reserves, especially CASH, so loosening the cap mechanically improves net yield. I would not interpret that as free risk-adjusted return. The backtest treats each reserve as a \$1 NAV instrument and does not model issuer risk, liquidity risk, bridge risk, depeg risk, or smart-contract tail risk.
 
-I did not make this the selected model because the task does not provide issuer, liquidity, or smart-contract risk inputs to calibrate the diversification benefit. Instead, the cap sensitivity is included as an additional direction explored and a clear next step for production risk policy.
+I keep the 50\% cap because it is a reasonable compromise. It gives up some yield relative to the uncapped version, but it avoids letting one APR signal dominate the entire portfolio.
+\section*{Stress Diagnostics}
 
-\section*{Addendum: Zero-Slippage Allocator}
+\begin{center}
+\includegraphics[width=\linewidth]{outputs/stress_one_day_nav_shock.png}
+\end{center}
 
-I also ran a deliberately frictionless addendum to make the trading-cost dependence explicit. This is not the selected model; it is an upper-bound diagnostic for what would happen if execution slippage were zero and, in one variant, if the allocator stopped treating turnover as costly.
+This chart applies a one-day 5\% NAV loss to one reserve at a time, holding the other reserves fixed. It is not estimating the probability of a depeg, and it is not used by the allocator. It simply asks: given the weights the strategy actually holds, how much would a one-reserve shock cost?
+
+The scale is the important part. With a 50\% max reserve weight, a 5\% shock to one reserve can still cost about 2.5\% of the portfolio. At the final portfolio value of \$10.423 million, a 5\% shock to either CASH or USD1 would cost about \$260.6k. That is 61.6\% of the \$423.3k in cumulative net yield earned by the strategy. Using average weights gives the same message: a 5\% shock to CASH would cost about \$246.6k, or 58.3\% of cumulative net yield, while the same shock to USD1 would cost about \$174.7k, or 41.3\%.
+
+The point is not that a 5\% shock is the right depeg assumption. The point is that the carry earned by the strategy is small relative to plausible principal shocks. The concentration cap limits the damage from any one reserve, but it does not make tail risk small.
+
+\section*{Wrong-Way APR-Instability Diagnostics}
+
+\begin{center}
+\includegraphics[width=\linewidth]{outputs/wrong_way_apr_vol_quartile_weights.png}
+\end{center}
+
+This chart checks whether the allocator tends to hold more of a reserve when that reserve's APR is more unstable. For each reserve, I compare the portfolio weight to the prior 14-day APR-instability measure used by the risk model. This is not a depeg or solvency test. It only checks whether the allocator is adding exposure during unstable APR periods.
+
+USDS is the main concern. Its average weight is 22.2\% during top-quartile APR-instability periods and close to 0\% during bottom-quartile periods. Its weight-to-instability correlation is 0.519. That does not mean USDS is unsafe, but it does mean the strategy tended to own USDS when its APR process was more erratic.
+
+CASH and USD1 show the opposite pattern, with negative weight-to-instability correlations. That is closer to what I would want: when the APR process becomes less stable, the allocator reduces exposure.
+
+Together, these two charts show two different risks. The stress chart shows how much a principal shock could cost at the weights the strategy actually holds. The wrong-way chart checks whether the APR-instability penalty is doing what it is supposed to do. Both are useful, but neither is a substitute for a real reserve-level risk model.
+
+\section*{Exploration: Zero-Slippage Allocator}
 
 \begin{center}
 \includegraphics[width=\linewidth]{outputs/zero_slippage_addendum.png}
@@ -179,23 +280,93 @@ I also ran a deliberately frictionless addendum to make the trading-cost depende
 \small
 \begin{tabular}{p{0.25\linewidth}rrrp{0.28\linewidth}}
 \toprule
-\textbf{Variant} & \textbf{Net Yield} & \textbf{Turnover} & \textbf{Slippage} & \textbf{Takeaway} \\
+\textbf{Variant} & \textbf{Net Yield} & \textbf{1-way Turn.} & \textbf{Slippage} & \textbf{Takeaway} \\
 \midrule
-Selected allocator, 1--3 bps & 4.42\% & 66.87\% & \$1,688 & Production-style base case. \\
-Selected allocator, 0 bps execution & 4.43\% & 66.87\% & \$0 & Removing realized slippage adds only 1.8 bps of cumulative yield. \\
-Zero-slippage allocator & 4.43\% & 766.84\% & \$0 & Setting the cost gate to 0 bps creates much more trading but almost no extra return. \\
-Frictionless optimizer & 4.45\% & 766.83\% & \$0 & Also removing the turnover penalty adds less than 4 bps versus the selected production run. \\
-Highest-recent-APR, 0 bps execution & 4.83\% & 2083.33\% & \$0 & Looks best only in a free-trading world and requires over 20x notional turnover. \\
+Selected allocator, 1--3 bps & 4.23\% & 812.32\% & \$15,287 & Base case with estimated execution costs. \\
+Selected allocator, 0 bps execution & 4.39\% & 812.32\% & \$0 & Removing realized slippage adds about 16 bps. \\
+Zero-slippage allocator & 4.44\% & 1901.85\% & \$0 & A zero-cost gate leads to much more trading. \\
+Frictionless optimizer & 4.44\% & 2473.58\% & \$0 & Removing turnover controls pushes turnover above 24x notional. \\
+Highest-recent-APR, 0 bps execution & 4.83\% & 2083.33\% & \$0 & Looks best only when trading is free. \\
 \bottomrule
 \end{tabular}
 \end{center}
 
-The useful result is that the selected allocator is not fragile to the exact slippage draw: switching its realized execution cost from 1--3 bps to 0 bps changes cumulative yield from 4.42\% to 4.43\%. The more aggressive zero-slippage variants mostly convert the same forecast signal into much higher turnover. The APR-chasing rule is included only to show the unrealistic upper bound if all trading were free.
+The main takeaway is that execution costs matter, but the bigger issue is turnover. When trading is treated as free, the aggressive variants trade much more and look better on yield. That is not a realistic comparison. The selected allocator gives up some yield because it is trying to avoid turning a small APR signal into constant rebalancing.
+\section*{Risk Limitations and Extension}
 
-\section*{Limitations}
+The main limitation of this backtest is that it treats risk mostly as APR instability. That is useful, but it is not the same thing as stablecoin risk. A reserve can have a smooth APR history and still carry meaningful issuer, redemption, bridge, smart-contract, or credit risk. In the current implementation, the risk penalty is based on the recent covariance of APRs:
 
-This backtest only models APR dynamics and simple rebalance slippage. It does not model reserve liquidity depth, issuer risk, smart-contract risk, stablecoin depeg risk, bridge risk, oracle risk, utilization shocks, withdrawal constraints, priority fees, transaction failure, custody constraints, or governance changes.
+\[
+\max_w \quad
+w^\top m_t
+- \lambda_{\mathrm{APR}}\sqrt{w^\top \Sigma^{\mathrm{APR}}_t w}
+- z\sqrt{w^\top S_t w}
+- \tau\lVert w-w_{t-1}\rVert_1.
+\]
 
-With more time, I would add liquidity-aware capacity constraints, reserve-level risk scores, depeg stress tests, gas and priority-fee modeling, Bayesian/shrinkage forecasts, entropy/diversification regularization, and walk-forward parameter selection.
+Here, \(\Sigma^{\mathrm{APR}}_t\) comes from recent APR history. It does not know anything about reserve attestations, redemption quality, bridge exposure, pool credit risk, or stressed liquidity. A 14-day APR window is therefore only a local signal about lending-rate volatility. It should not be interpreted as a complete measure of economic risk.
 
+A better version of the allocator would separate APR process risk from structural stablecoin risk. One simple way to do this is to add a reserve-level risk haircut:
+
+\[
+\max_w \quad
+w^\top m_t
+- \lambda_{\mathrm{APR}}\sqrt{w^\top \Sigma^{\mathrm{APR}}_t w}
+- z\sqrt{w^\top S_t w}
+- \tau\lVert w-w_{t-1}\rVert_1
+- \rho_t^\top w.
+\]
+
+The vector \(\rho_t\) would summarize risks that are not visible in the APR series, such as issuer quality, backing, redemption path, bridge or wrapper exposure, governance risk, and smart-contract risk. This would make the model less willing to allocate to a reserve simply because its recent APR looked attractive.
+
+The other missing piece is tail risk. The current stress diagnostic asks what happens if one reserve loses 5\% of NAV, but it does not estimate how likely that loss is or how large losses could be in the tail. A more serious approach would model each reserve’s return as yield minus a possible jump loss:
+
+\[
+r_{i,t} = \frac{\text{APR}_{i,t}}{365 \cdot 24} - L_{i,t},
+\qquad
+L_{i,t} = J_{i,t} Z_{i,t}.
+\]
+
+Here, \(J_{i,t}\) indicates whether a gap event occurs, and \(Z_{i,t}\) is the loss size conditional on that event. Gap events would include depegs, redemption haircuts, bridge impairments, withdrawal freezes, pool credit losses, or oracle failures. The portfolio objective could then penalize expected shortfall:
+
+\[
+\max_w \quad
+\text{LCB}_z(w)
+- \lambda \sqrt{w^\top \Sigma_t w}
+- \tau \|w - w_{t-1}\|_1
+- \gamma \cdot \text{CVaR}_\alpha(w^\top L_t).
+\]
+
+This is the right form because it focuses directly on downside loss rather than treating all APR variation as equally important. It also keeps the optimization structure manageable, since portfolio loss is still linear in the weights for each simulated scenario.
+
+I do not estimate reserve-level gap probabilities in this backtest because the provided data only contains APR histories. It does not include stablecoin prices, redemption data, reserve attestations, bridge exposure, Maple pool credit data, or liquidity-depth history. Estimating depeg probabilities from APR data alone would create a false sense of precision.
+
+In a fuller version, I would build an event dataset first. For each reserve, I would define a gap event over a fixed horizon, such as a price falling below \$0.995, a redemption impairment, a withdrawal freeze, a bridge exploit, or a pool-level credit loss. A simple starting point would be:
+
+\[
+\hat p_i = \frac{N_i}{Y_i},
+\qquad
+\hat Z_i = \text{average loss conditional on a gap event},
+\]
+
+where \(N_i\) is the number of observed gap-event windows and \(Y_i\) is the number of reserve-years observed. For newer reserves, this estimate should not be purely asset-specific because there may be very little history. I would instead use a hierarchical model:
+
+\[
+\operatorname{logit}(p_i) =
+\beta_0
++ \beta_{\mathrm{issuer\ type}}
++ \beta_{\mathrm{reserve\ transparency}}
++ \beta_{\mathrm{redemption\ path}}
++ \beta_{\mathrm{bridge\ or\ wrapper}}
++ \beta_{\mathrm{pool\ credit}}
++ u_i.
+\]
+
+This lets newer assets borrow information from similar stablecoins while still allowing reserve-specific risk to matter.
+
+The final step would be to simulate joint loss scenarios using the estimated event probabilities, severity distributions, and tail dependence. This is important because stablecoin failures are not independent. A market-wide liquidity shock or banking shock can affect several reserves at once. After that, I would re-run the allocator with the CVaR penalty and compare it to the current version on yield, turnover, concentration, and expected shortfall.
+
+My expectation is that the risk-aware version would give up some yield but reduce downside exposure by more. It would also likely allocate less to newer or less transparent reserves unless their APR advantage was large enough to compensate for the added tail risk.
+
+Even this extension would not cover every risk. Governance attacks, regulatory action, novel smart-contract exploits, and Solana-level outages are hard to estimate from historical reserve data. Those risks should probably be handled through hard position limits, issuer whitelists, and operational monitoring rather than through the optimizer alone.
 \end{document}

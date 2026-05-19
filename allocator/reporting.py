@@ -47,6 +47,11 @@ def build_comparison_curves(
     return curves
 
 
+def build_daily_reserve_yields(hourly_apr: pd.DataFrame, periods_per_year: int = 365 * 24) -> pd.DataFrame:
+    daily_yields = (1.0 + hourly_apr.astype(float) / periods_per_year).resample("D").prod() - 1.0
+    return daily_yields.reset_index().rename(columns={"index": "timestamp"})
+
+
 def summarize_performance(
     comparison_curves: pd.DataFrame,
     rebalances: pd.DataFrame,
@@ -122,7 +127,9 @@ def save_outputs(
     rebalances: pd.DataFrame,
     best_reserve: str,
     method_comparison: pd.DataFrame | None = None,
+    daily_reserve_yields: pd.DataFrame | None = None,
     forecast_error: pd.DataFrame | None = None,
+    forecast_error_timeseries: pd.DataFrame | None = None,
     cap_sensitivity: pd.DataFrame | None = None,
     zero_slippage_addendum: pd.DataFrame | None = None,
 ) -> None:
@@ -135,9 +142,18 @@ def save_outputs(
     if method_comparison is not None:
         method_comparison.to_csv(path / "method_comparison.csv", index=False)
         save_method_comparison_chart(method_comparison, path / "method_comparison.png")
+    if daily_reserve_yields is not None:
+        daily_reserve_yields.to_csv(path / "daily_yield_by_reserve.csv", index=False)
+        save_daily_reserve_yield_chart(daily_reserve_yields, path / "daily_yield_by_reserve.png")
     if forecast_error is not None:
         forecast_error.to_csv(path / "forecast_error_by_reserve.csv", index=False)
-        save_forecast_error_chart(forecast_error, path / "forecast_error_by_reserve.png")
+        if forecast_error_timeseries is not None:
+            forecast_error_timeseries.to_csv(path / "forecast_error_timeseries.csv", index=False)
+        save_forecast_error_chart(
+            forecast_error,
+            path / "forecast_error_by_reserve.png",
+            forecast_error_timeseries=forecast_error_timeseries,
+        )
     if cap_sensitivity is not None:
         cap_sensitivity.to_csv(path / "cap_sensitivity.csv", index=False)
         save_cap_sensitivity_chart(cap_sensitivity, path / "cap_sensitivity.png")
@@ -147,27 +163,62 @@ def save_outputs(
     allocation_summary = build_allocation_summary(rebalances)
     if not allocation_summary.empty:
         allocation_summary.to_csv(path / "allocation_summary.csv", index=False)
+    turnover_timeseries = build_turnover_timeseries(rebalances)
+    if not turnover_timeseries.empty:
+        turnover_timeseries.to_csv(path / "turnover_timeseries.csv", index=False)
     (path / "best_single_reserve.txt").write_text(f"{best_reserve}\n", encoding="utf-8")
     save_performance_chart(comparison_curves, path / "performance_chart.png", best_reserve)
     save_allocation_chart(rebalances, path / "allocation_weights.png")
     save_weight_heatmap(rebalances, path / "weights_heatmap.png")
+    save_turnover_timeseries_chart(rebalances, path / "turnover_timeseries.png")
     save_tear_sheet(comparison_curves, metrics, rebalances, path / "tear_sheet.png", best_reserve)
 
 
 def save_performance_chart(comparison_curves: pd.DataFrame, path: str | Path, best_reserve: str) -> None:
     cumulative = comparison_curves / comparison_curves.iloc[0] - 1.0
+    reserve_columns = [
+        column
+        for column in cumulative.columns
+        if column.startswith("reserve_") and column.endswith("_value")
+    ]
+    reserve_colors = {
+        "USDC": "#64748b",
+        "PYUSD": "#0ea5e9",
+        "USDG": "#22c55e",
+        "CASH": "#a855f7",
+        "USDS": "#f97316",
+        "USD1": "#ef4444",
+    }
     labels = {
-        "strategy_value": "Turnover-aware optimizer",
+        "strategy_value": "Bayesian no-trade credible-yield",
         "risk_adjusted_momentum_value": "Risk-adjusted momentum",
         "equal_weight_value": "Equal weight",
-        "best_single_value": f"Best single ({best_reserve}, hindsight oracle)",
     }
+    if not reserve_columns:
+        labels["best_single_value"] = f"Best single ({best_reserve}, hindsight oracle)"
 
     fig, ax = plt.subplots(figsize=(11, 6))
     plotted_columns = []
+    best_reserve_column = f"reserve_{best_reserve}_value"
+    for column in reserve_columns:
+        reserve = column.removeprefix("reserve_").removesuffix("_value")
+        is_best = column == best_reserve_column
+        ax.plot(
+            cumulative.index,
+            cumulative[column] * 100.0,
+            label=f"{reserve}{' (best single)' if is_best else ''}",
+            linewidth=2.0 if is_best else 1.2,
+            linestyle="-" if is_best else "--",
+            alpha=0.80 if is_best else 0.52,
+            color=reserve_colors.get(reserve),
+            zorder=2 if is_best else 1,
+        )
+        if is_best:
+            plotted_columns.append(column)
+
     for column, label in labels.items():
         if column in cumulative.columns:
-            ax.plot(cumulative.index, cumulative[column] * 100.0, label=label, linewidth=2)
+            ax.plot(cumulative.index, cumulative[column] * 100.0, label=label, linewidth=2.4, zorder=3)
             plotted_columns.append(column)
 
     for column in plotted_columns:
@@ -181,14 +232,53 @@ def save_performance_chart(comparison_curves: pd.DataFrame, path: str | Path, be
             fontsize=8,
         )
 
-    ax.set_title("Cumulative Net Yield: Turnover-Aware Allocator vs Baselines")
+    ax.set_title("Cumulative Net Yield: Allocator, Baselines, and Reserve Histories")
     ax.set_ylabel("Cumulative yield (%)")
     ax.set_xlabel("Date")
     ax.grid(True, alpha=0.25)
-    ax.legend()
+    ax.legend(ncol=2, fontsize=8)
     fig.autofmt_xdate()
     fig.tight_layout()
     fig.savefig(path, dpi=160)
+    plt.close(fig)
+
+
+def save_daily_reserve_yield_chart(daily_reserve_yields: pd.DataFrame, path: str | Path) -> None:
+    if daily_reserve_yields.empty:
+        return
+
+    yields = daily_reserve_yields.copy()
+    yields["timestamp"] = pd.to_datetime(yields["timestamp"], utc=True)
+    yields = yields.set_index("timestamp").sort_index()
+
+    reserve_colors = {
+        "USDC": "#64748b",
+        "PYUSD": "#0ea5e9",
+        "USDG": "#22c55e",
+        "CASH": "#a855f7",
+        "USDS": "#f97316",
+        "USD1": "#ef4444",
+    }
+
+    fig, ax = plt.subplots(figsize=(11, 5.4))
+    for reserve in yields.columns:
+        ax.plot(
+            yields.index,
+            yields[reserve] * 10_000.0,
+            label=reserve,
+            linewidth=1.35,
+            alpha=0.88,
+            color=reserve_colors.get(reserve),
+        )
+
+    ax.set_title("Daily Yield by Reserve")
+    ax.set_ylabel("Daily yield (bps)")
+    ax.set_xlabel("Date")
+    ax.grid(True, alpha=0.25)
+    ax.legend(ncol=6, fontsize=8, loc="upper left")
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    fig.savefig(path, dpi=170)
     plt.close(fig)
 
 
@@ -239,16 +329,85 @@ def save_weight_heatmap(rebalances: pd.DataFrame, path: str | Path) -> None:
     plt.close(fig)
 
 
+def save_turnover_timeseries_chart(rebalances: pd.DataFrame, path: str | Path) -> None:
+    turnover = build_turnover_timeseries(rebalances)
+    if turnover.empty:
+        return
+
+    fig, ax = plt.subplots(figsize=(11, 5.4))
+    ax.bar(
+        turnover["timestamp"],
+        turnover["turnover"] * 100.0,
+        width=0.85,
+        color="#d97706",
+        alpha=0.78,
+        label="Daily one-way turnover",
+    )
+    ax.set_title("Daily One-Way Turnover")
+    ax.set_ylabel("Daily turnover (%)")
+    ax.set_xlabel("Rebalance date")
+    ax.grid(True, axis="y", alpha=0.25)
+
+    cumulative_ax = ax.twinx()
+    cumulative_ax.plot(
+        turnover["timestamp"],
+        turnover["cumulative_turnover"] * 100.0,
+        color="#2563eb",
+        linewidth=2.0,
+        label="Cumulative one-way turnover",
+    )
+    cumulative_ax.set_ylabel("Cumulative turnover (%)")
+
+    handles, labels = ax.get_legend_handles_labels()
+    cumulative_handles, cumulative_labels = cumulative_ax.get_legend_handles_labels()
+    ax.legend(handles + cumulative_handles, labels + cumulative_labels, loc="upper left", fontsize=8)
+
+    final_turnover = turnover["cumulative_turnover"].iloc[-1] * 100.0
+    cumulative_ax.annotate(
+        f"{final_turnover:.1f}%",
+        xy=(turnover["timestamp"].iloc[-1], final_turnover),
+        xytext=(5, 0),
+        textcoords="offset points",
+        va="center",
+        fontsize=8,
+        color="#2563eb",
+    )
+
+    note = (
+        "Execution caveat: 1-3 bps is a day-to-day modeling assumption for ordinary rebalances.\n"
+        "Majority liquidations or exits from smaller-NAV/thinner-liquidity reserves can face "
+        "capacity constraints and much higher slippage."
+    )
+    fig.text(
+        0.5,
+        0.02,
+        note,
+        ha="center",
+        va="bottom",
+        fontsize=8.4,
+        color="#334155",
+        bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f8fafc", "edgecolor": "#cbd5e1", "alpha": 0.95},
+    )
+
+    fig.autofmt_xdate()
+    fig.tight_layout(rect=[0, 0.18, 1, 1])
+    fig.savefig(path, dpi=160)
+    plt.close(fig)
+
+
 def save_method_comparison_chart(method_comparison: pd.DataFrame, path: str | Path) -> None:
     if method_comparison.empty:
         return
 
     methods = method_comparison.copy()
     display_names = {
-        "final_forecast_risk_turnover": "Final optimizer",
+        "bayesian_no_trade_credible_yield": "Bayesian no-trade",
         "highest_recent_apr": "Highest recent APR",
-        "forecast_only_capped": "Forecast only",
-        "forecast_plus_risk": "Forecast + risk",
+        "ewma_risk_turnover": "EWMA risk+turnover",
+        "independent_bayesian_risk_turnover": "Bayes APR gate",
+        "bayesian_no_risk_aversion": "Bayes no risk aversion",
+        "bayesian_forecast_only_capped": "Bayes forecast only",
+        "bayesian_forecast_plus_risk": "Bayes forecast+risk",
         "risk_adjusted_momentum": "Risk momentum",
         "equal_weight": "Equal weight",
     }
@@ -281,20 +440,60 @@ def save_method_comparison_chart(method_comparison: pd.DataFrame, path: str | Pa
     plt.close(fig)
 
 
-def save_forecast_error_chart(forecast_error: pd.DataFrame, path: str | Path) -> None:
+def save_forecast_error_chart(
+    forecast_error: pd.DataFrame,
+    path: str | Path,
+    forecast_error_timeseries: pd.DataFrame | None = None,
+) -> None:
     if forecast_error.empty:
         return
 
     errors = forecast_error.sort_values("forecast_rmse", ascending=True)
-    fig, ax = plt.subplots(figsize=(10, 5.5))
-    ax.barh(errors["reserve"], errors["forecast_rmse"] * 100.0, color="#0f766e", label="RMSE")
-    ax.scatter(errors["forecast_mae"] * 100.0, errors["reserve"], color="#f97316", label="MAE", zorder=3)
-    ax.axvline(0, color="black", linewidth=0.8)
-    ax.set_title("Next-Day APR Forecast Error by Reserve")
-    ax.set_xlabel("APR error (percentage points)")
-    ax.set_ylabel("Reserve")
-    ax.grid(True, axis="x", alpha=0.25)
-    ax.legend()
+
+    has_timeseries = forecast_error_timeseries is not None and not forecast_error_timeseries.empty
+    if has_timeseries:
+        fig, axes = plt.subplots(2, 1, figsize=(12, 8.6), gridspec_kw={"height_ratios": [1.35, 1.0]})
+        ts_ax, summary_ax = axes
+        series = forecast_error_timeseries.copy()
+        series["timestamp"] = pd.to_datetime(series["timestamp"], utc=True)
+        pivot = series.pivot(index="timestamp", columns="reserve", values="error").sort_index()
+        reserve_colors = {
+            "USDC": "#64748b",
+            "PYUSD": "#0ea5e9",
+            "USDG": "#22c55e",
+            "CASH": "#a855f7",
+            "USDS": "#f97316",
+            "USD1": "#ef4444",
+        }
+        for reserve in pivot.columns:
+            ts_ax.plot(
+                pivot.index,
+                pivot[reserve] * 100.0,
+                label=reserve,
+                linewidth=1.3,
+                alpha=0.86,
+                color=reserve_colors.get(reserve),
+            )
+        ts_ax.axhline(0.0, color="#0f172a", linewidth=0.8)
+        ts_ax.set_title("Next-Day APR Forecast Error Over Time")
+        ts_ax.set_ylabel("Realized - forecast APR (pp)")
+        ts_ax.grid(True, alpha=0.25)
+        ts_ax.legend(ncol=6, fontsize=8, loc="upper left")
+        fig.autofmt_xdate()
+    else:
+        fig, summary_ax = plt.subplots(figsize=(10, 5.5))
+
+    summary_ax.barh(errors["reserve"], errors["forecast_rmse"] * 100.0, color="#0f766e", label="RMSE")
+    summary_ax.scatter(errors["forecast_mae"] * 100.0, errors["reserve"], color="#f97316", label="MAE", zorder=3)
+    summary_ax.axvline(0, color="black", linewidth=0.8)
+    summary_ax.set_title("Forecast Error Summary by Reserve")
+    summary_ax.set_xlabel("APR error (percentage points)")
+    summary_ax.set_ylabel("Reserve")
+    summary_ax.grid(True, axis="x", alpha=0.25)
+    summary_ax.legend()
+
+    if has_timeseries:
+        fig.suptitle("Forecast Diagnostics: Time Series and Reserve Summary", fontsize=15)
     fig.tight_layout()
     fig.savefig(path, dpi=170)
     plt.close(fig)
@@ -453,6 +652,18 @@ def build_allocation_summary(rebalances: pd.DataFrame) -> pd.DataFrame:
         }
     )
     return summary.sort_values("average_weight", ascending=False)
+
+
+def build_turnover_timeseries(rebalances: pd.DataFrame) -> pd.DataFrame:
+    required_columns = {"timestamp", "turnover"}
+    if rebalances.empty or not required_columns.issubset(rebalances.columns):
+        return pd.DataFrame(columns=["timestamp", "turnover", "cumulative_turnover"])
+
+    turnover = rebalances.loc[:, ["timestamp", "turnover"]].copy()
+    turnover["timestamp"] = pd.to_datetime(turnover["timestamp"], utc=True)
+    turnover = turnover.sort_values("timestamp").reset_index(drop=True)
+    turnover["cumulative_turnover"] = turnover["turnover"].cumsum()
+    return turnover
 
 
 def _weight_matrix(rebalances: pd.DataFrame) -> pd.DataFrame:

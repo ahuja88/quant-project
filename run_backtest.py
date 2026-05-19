@@ -10,7 +10,9 @@ os.environ.setdefault("GLOG_minloglevel", "2")
 import pandas as pd
 
 from allocator import (
+    APRHeuristicGateBayesianStrategy,
     BacktestConfig,
+    EWMATurnoverAwareOptimizerStrategy,
     HighestRecentAPRStrategy,
     RESERVES,
     RiskAdjustedMomentumStrategy,
@@ -18,7 +20,21 @@ from allocator import (
     load_hourly_apr,
 )
 from allocator.backtest import run_fixed_weight_backtest, run_strategy_backtest
-from allocator.reporting import build_comparison_curves, format_metrics, save_outputs, summarize_performance
+from allocator.diagnostics import (
+    build_event_window_signal_audit,
+    build_one_day_nav_shock_stress_from_result,
+    build_wrong_way_apr_vol_audit,
+    save_one_day_nav_shock_chart,
+    save_wrong_way_apr_vol_chart,
+    save_wrong_way_quartile_weight_chart,
+)
+from allocator.reporting import (
+    build_comparison_curves,
+    build_daily_reserve_yields,
+    format_metrics,
+    save_outputs,
+    summarize_performance,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -47,13 +63,16 @@ def main() -> None:
 
     ablation_strategies = {
         "highest_recent_apr": HighestRecentAPRStrategy(),
-        "forecast_only_capped": TurnoverAwareOptimizerStrategy(
+        "ewma_risk_turnover": EWMATurnoverAwareOptimizerStrategy(),
+        "independent_bayesian_risk_turnover": APRHeuristicGateBayesianStrategy(),
+        "bayesian_no_risk_aversion": TurnoverAwareOptimizerStrategy(risk_aversion=0.0),
+        "bayesian_forecast_only_capped": TurnoverAwareOptimizerStrategy(
             risk_aversion=0.0,
             turnover_penalty_apr=0.0,
             rebalance_threshold_multiplier=0.0,
             max_weight=0.50,
         ),
-        "forecast_plus_risk": TurnoverAwareOptimizerStrategy(
+        "bayesian_forecast_plus_risk": TurnoverAwareOptimizerStrategy(
             risk_aversion=0.05,
             turnover_penalty_apr=0.0,
             rebalance_threshold_multiplier=0.0,
@@ -91,11 +110,18 @@ def main() -> None:
     risk_momentum_curve = ablation_results["risk_adjusted_momentum"].hourly_curve.rename(
         columns={"strategy_value": "risk_adjusted_momentum_value"}
     )
+    reserve_history_curves = {
+        f"reserve_{reserve}_value": curve["best_single_value"].rename(f"reserve_{reserve}_value")
+        for reserve, curve in single_curves.items()
+    }
     comparison_curves = build_comparison_curves(
         strategy_result.hourly_curve,
         equal_curve,
         best_single_curve,
-        extra_curves={"risk_adjusted_momentum_value": risk_momentum_curve},
+        extra_curves={
+            "risk_adjusted_momentum_value": risk_momentum_curve,
+            **reserve_history_curves,
+        },
     )
     metrics = summarize_performance(
         comparison_curves,
@@ -104,13 +130,15 @@ def main() -> None:
         gross_curve=gross_strategy_result.hourly_curve,
     )
     method_comparison = build_method_comparison(
-        {"final_forecast_risk_turnover": (strategy_result.hourly_curve, strategy_result.rebalances)}
+        {"bayesian_no_trade_credible_yield": (strategy_result.hourly_curve, strategy_result.rebalances)}
         | {name: (result.hourly_curve, result.rebalances) for name, result in ablation_results.items()},
         equal_curve,
         best_single_curve,
         args.initial_capital,
     )
-    forecast_error = build_forecast_error_summary(hourly_apr, strategy)
+    forecast_error_timeseries = build_forecast_error_timeseries(hourly_apr, strategy)
+    forecast_error = build_forecast_error_summary(forecast_error_timeseries)
+    daily_reserve_yields = build_daily_reserve_yields(hourly_apr, config.periods_per_year)
     cap_sensitivity = build_cap_sensitivity(hourly_apr, config)
     zero_slippage_addendum = build_zero_slippage_addendum(
         hourly_apr,
@@ -122,24 +150,53 @@ def main() -> None:
         production_result=strategy_result,
         production_zero_execution_result=gross_strategy_result,
     )
-
+    one_day_nav_stress = build_one_day_nav_shock_stress_from_result(
+        strategy_result,
+        initial_capital=args.initial_capital,
+    )
+    wrong_way_apr_vol_audit = build_wrong_way_apr_vol_audit(
+        hourly_apr,
+        strategy_result.rebalances,
+        lookback_hours=strategy.risk_lookback_hours,
+    )
+    event_window_signal_audit = build_event_window_signal_audit(
+        hourly_apr,
+        strategy_result.rebalances,
+        strategy,
+    )
+    output_path = Path(args.output_dir)
     save_outputs(
-        Path(args.output_dir),
+        output_path,
         comparison_curves,
         metrics,
         strategy_result.rebalances,
         best_reserve,
         method_comparison=method_comparison,
+        daily_reserve_yields=daily_reserve_yields,
         forecast_error=forecast_error,
+        forecast_error_timeseries=forecast_error_timeseries,
         cap_sensitivity=cap_sensitivity,
         zero_slippage_addendum=zero_slippage_addendum,
     )
-
+    one_day_nav_stress.to_csv(output_path / "stress_one_day_nav_shock.csv", index=False)
+    save_one_day_nav_shock_chart(one_day_nav_stress, output_path / "stress_one_day_nav_shock.png")
+    wrong_way_apr_vol_audit.to_csv(output_path / "wrong_way_apr_vol_audit.csv", index=False)
+    event_window_signal_audit.to_csv(output_path / "event_window_signal_audit.csv", index=False)
+    save_wrong_way_quartile_weight_chart(
+        wrong_way_apr_vol_audit,
+        output_path / "wrong_way_apr_vol_quartile_weights.png",
+    )
+    save_wrong_way_apr_vol_chart(
+        hourly_apr,
+        strategy_result.rebalances,
+        output_path / "wrong_way_apr_vol_audit.png",
+        lookback_hours=strategy.risk_lookback_hours,
+    )
     print("Stablecoin Yield Allocator Tear Sheet")
     print("=" * 40)
     print(f"Data: {args.data_path}")
     print(f"Period: {hourly_apr.index[0]} to {hourly_apr.index[-1]}")
-    print("Selected strategy: turnover-aware optimizer")
+    print("Selected strategy: Bayesian no-trade credible-yield allocator")
     print(f"Best single reserve in hindsight: {best_reserve}")
     print()
     print(format_metrics(metrics))
@@ -153,7 +210,13 @@ def main() -> None:
     print("Zero-slippage addendum")
     print(zero_slippage_addendum.to_string(index=False, formatters=_zero_slippage_formatters()))
     print()
-    print(f"Outputs written to: {Path(args.output_dir).resolve()}")
+    print("One-day NAV stress")
+    print(one_day_nav_stress.to_string(index=False, formatters=_one_day_nav_stress_formatters()))
+    print()
+    print("Wrong-way APR instability audit")
+    print(wrong_way_apr_vol_audit.to_string(index=False, formatters=_wrong_way_formatters()))
+    print()
+    print(f"Outputs written to: {output_path.resolve()}")
 
 
 def build_method_comparison(
@@ -196,7 +259,7 @@ def build_method_comparison(
     return pd.DataFrame(rows).sort_values("cumulative_yield_net", ascending=False)
 
 
-def build_forecast_error_summary(hourly_apr: pd.DataFrame, strategy: TurnoverAwareOptimizerStrategy) -> pd.DataFrame:
+def build_forecast_error_timeseries(hourly_apr: pd.DataFrame, strategy: TurnoverAwareOptimizerStrategy) -> pd.DataFrame:
     rows = []
     for idx, timestamp in enumerate(hourly_apr.index):
         if timestamp.hour != 0 or idx < strategy.min_history_hours:
@@ -217,12 +280,14 @@ def build_forecast_error_summary(hourly_apr: pd.DataFrame, strategy: TurnoverAwa
                     "error": realized_next_day[reserve] - forecast[reserve],
                 }
             )
+    return pd.DataFrame(rows)
 
-    errors = pd.DataFrame(rows)
-    if errors.empty:
-        return errors
+
+def build_forecast_error_summary(forecast_error_timeseries: pd.DataFrame) -> pd.DataFrame:
+    if forecast_error_timeseries.empty:
+        return pd.DataFrame(columns=["reserve", "forecast_bias", "forecast_mae", "forecast_rmse"])
     return (
-        errors.groupby("reserve")
+        forecast_error_timeseries.groupby("reserve")
         .agg(
             forecast_bias=("error", "mean"),
             forecast_mae=("error", lambda values: values.abs().mean()),
@@ -235,7 +300,7 @@ def build_forecast_error_summary(hourly_apr: pd.DataFrame, strategy: TurnoverAwa
 
 def build_cap_sensitivity(hourly_apr: pd.DataFrame, config: BacktestConfig) -> pd.DataFrame:
     rows = []
-    for max_weight in (0.50, 0.40, 0.35, 0.30):
+    for max_weight in (0.25, 0.50, 0.75, 1.00):
         strategy = TurnoverAwareOptimizerStrategy(max_weight=max_weight)
         result = run_strategy_backtest(hourly_apr, strategy, config)
         weight_columns = [column for column in result.rebalances.columns if column.startswith("weight_")]
@@ -252,7 +317,7 @@ def build_cap_sensitivity(hourly_apr: pd.DataFrame, config: BacktestConfig) -> p
                 "average_usd1_weight": average_weights.get("weight_USD1", 0.0),
             }
         )
-    return pd.DataFrame(rows).sort_values("max_weight", ascending=False)
+    return pd.DataFrame(rows).sort_values("max_weight")
 
 
 def build_zero_slippage_addendum(
@@ -345,10 +410,13 @@ def build_zero_slippage_addendum(
 
 def _method_comment(method: str) -> str:
     comments = {
-        "final_forecast_risk_turnover": "Selected production-style allocator",
+        "bayesian_no_trade_credible_yield": "Bayesian credible-yield allocator with utility no-trade gate",
         "highest_recent_apr": "Naive APR chasing",
-        "forecast_only_capped": "EWMA forecast with concentration cap",
-        "forecast_plus_risk": "Forecast plus APR covariance penalty",
+        "ewma_risk_turnover": "EWMA forecast with same risk, turnover, and gate controls",
+        "independent_bayesian_risk_turnover": "Independent Bayesian optimizer with old APR-edge gate",
+        "bayesian_no_risk_aversion": "Bayesian no-trade allocator with APR-process risk aversion set to zero",
+        "bayesian_forecast_only_capped": "Bayesian credible-yield forecast with concentration cap",
+        "bayesian_forecast_plus_risk": "Bayesian credible-yield forecast plus APR-process covariance penalty",
         "risk_adjusted_momentum": "Simple score-based allocator",
     }
     return comments.get(method, "")
@@ -400,6 +468,27 @@ def _cap_sensitivity_formatters() -> dict[str, object]:
 
 def _zero_slippage_formatters() -> dict[str, object]:
     return _method_comparison_formatters()
+
+
+def _one_day_nav_stress_formatters() -> dict[str, object]:
+    return {
+        "weight": lambda value: f"{value:.2%}",
+        "nav_shock": lambda value: f"{value:.2%}",
+        "loss_dollars": lambda value: f"${value:,.2f}",
+        "loss_pct_of_cumulative_yield": lambda value: f"{value:.2%}",
+    }
+
+
+def _wrong_way_formatters() -> dict[str, object]:
+    return {
+        "average_weight": lambda value: f"{value:.2%}",
+        "max_weight": lambda value: f"{value:.2%}",
+        "average_rolling_apr_instability": lambda value: f"{value:.2%}",
+        "weight_apr_instability_correlation": lambda value: f"{value:.3f}",
+        "average_weight_top_instability_quartile": lambda value: f"{value:.2%}",
+        "average_weight_bottom_instability_quartile": lambda value: f"{value:.2%}",
+        "top_minus_bottom_quartile_weight": lambda value: f"{value:.2%}",
+    }
 
 
 if __name__ == "__main__":

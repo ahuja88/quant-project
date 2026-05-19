@@ -1,16 +1,52 @@
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+*.egg-info/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-.ipynb_checkpoints/
+.coverage
+coverage.xml
+htmlcov/
+
+# Virtual environments and local config
 .venv/
 venv/
+env/
 .env
-*.egg-info/
-dist/
+.env.*
+
+# Notebooks and tooling
+.ipynb_checkpoints/
+.vscode/
+.idea/
+
+# Build artifacts
 build/
-.DS_Store
+dist/
+
+# Generated project artifacts
+outputs/
+
+# Local data extracts
+data/*.csv
+data/*.parquet
+
+# Logs and temporary files
 *.log
+*.tmp
+*.swp
+*.swo
+.DS_Store
+
+# LaTeX auxiliaries
 *.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
 *.out
+*.synctex.gz
+*.toc
